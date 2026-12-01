@@ -1,12 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   FileCode2,
+  Layers,
   Plus,
   Sparkles,
   Trash2,
@@ -39,14 +42,31 @@ import {
   VILLAGE_STORY_SAMPLE_PROJECT,
   VectorEnvironment,
 } from '../types/sceneDna';
-import { formatProjectJson, validateSceneDnaJson } from '../utils/jsonValidator';
+import {
+  formatProjectJson,
+  mergeAndRenumberScenes,
+  validateSceneDnaJson,
+  validateScenePartJson,
+} from '../utils/jsonValidator';
 import { getSceneSfxCue, playSynthesizedSfxCue } from '../utils/sfxEngine';
-import { copyTextSafely, formatTimeDetailed, getTotalDuration } from '../utils/timeSync';
+import {
+  copyTextSafely,
+  formatTimeDetailed,
+  formatTimeMMSS,
+  getTotalDuration,
+} from '../utils/timeSync';
 
 interface SceneEditorTabProps {
   project: SceneDnaProject;
   onUpdateProject: (next: SceneDnaProject) => void;
 }
+
+interface PartDraftSlot {
+  uid: string;
+  text: string;
+}
+
+const SCENES_PER_PAGE = 20;
 
 function cloneSceneItem(s: SceneDnaItem, nextId?: number | string): SceneDnaItem {
   return {
@@ -72,10 +92,41 @@ export const SceneEditorTab: React.FC<SceneEditorTabProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [copiedVoiceover, setCopiedVoiceover] = useState(false);
 
+  // Part-by-Part JSON Merger state
+  const [showMergePanel, setShowMergePanel] = useState(false);
+  const [partDrafts, setPartDrafts] = useState<PartDraftSlot[]>([
+    { uid: 'part-slot-1', text: '' },
+    { uid: 'part-slot-2', text: '' },
+    { uid: 'part-slot-3', text: '' },
+  ]);
+  const [mergeErrors, setMergeErrors] = useState<string[]>([]);
+
+  // Pagination for long-form projects (200+ beats)
+  const [scenePage, setScenePage] = useState(0);
+
   useEffect(() => {
     setJsonText(formatProjectJson(project));
     setValidationErrors([]);
   }, [project]);
+
+  const totalPages = Math.max(1, Math.ceil(project.scenes.length / SCENES_PER_PAGE));
+
+  useEffect(() => {
+    if (scenePage >= totalPages) {
+      setScenePage(Math.max(0, totalPages - 1));
+    }
+  }, [scenePage, totalPages]);
+
+  const parsedParts = useMemo(
+    () =>
+      partDrafts.map((slot) => {
+        if (!slot.text.trim()) {
+          return { isEmpty: true as const, result: null };
+        }
+        return { isEmpty: false as const, result: validateScenePartJson(slot.text) };
+      }),
+    [partDrafts]
+  );
 
   const handleJsonDraftChange = (value: string) => {
     setJsonText(value);
@@ -238,13 +289,93 @@ export const SceneEditorTab: React.FC<SceneEditorTabProps> = ({
     updateScenes(next);
   };
 
+  const handleExecuteMerge = (mode: 'replace' | 'append') => {
+    setMergeErrors([]);
+    const nonEmptyEntries = parsedParts
+      .map((entry, idx) => ({ entry, partNo: idx + 1 }))
+      .filter((item) => !item.entry.isEmpty);
+
+    if (nonEmptyEntries.length === 0) {
+      setMergeErrors(['অনুগ্রহ করে অন্তত একটি পার্টের JSON পেস্ট করুন।']);
+      return;
+    }
+
+    const brokenParts = nonEmptyEntries.filter(
+      (item) => !item.entry.result?.valid || !item.entry.result.scenes
+    );
+    if (brokenParts.length > 0) {
+      const errorList = brokenParts.map(
+        (b) =>
+          `পার্ট #${b.partNo}: ${b.entry.result?.errors[0] || 'অবৈধ JSON ফরম্যাট।'}`
+      );
+      setMergeErrors([
+        ...errorList,
+        'নিরাপত্তার স্বার্থে বিদ্যমান সিন অপরিবর্তিত রাখা হয়েছে। ত্রুটি ঠিক করে আবার চেষ্টা করুন।',
+      ]);
+      return;
+    }
+
+    const validSceneArrays = nonEmptyEntries.map((item) => item.entry.result!.scenes!);
+    const firstValidMeta = nonEmptyEntries[0].entry.result!;
+
+    if (mode === 'replace') {
+      const mergedScenes = mergeAndRenumberScenes(validSceneArrays);
+      const rawTitle = firstValidMeta.detectedTitle || project.title;
+      const cleanTitle = rawTitle.replace(/\s*\(Part\s*\d+\s*\/\s*\d+\)\s*/gi, '').trim() || project.title;
+      onUpdateProject({
+        ...project,
+        title: cleanTitle,
+        aspectRatio: firstValidMeta.aspectRatio || project.aspectRatio,
+        visualStyle: firstValidMeta.visualStyle || project.visualStyle,
+        languageMode: firstValidMeta.languageMode || project.languageMode,
+        scenes: mergedScenes,
+      });
+      setScenePage(0);
+      setStatusMessage(
+        `${nonEmptyEntries.length}টি পার্ট সফলভাবে মার্জ হয়ে মোট ${mergedScenes.length}টি সিন তৈরি হয়েছে!`
+      );
+      setShowMergePanel(false);
+    } else {
+      const mergedScenes = mergeAndRenumberScenes([project.scenes, ...validSceneArrays]);
+      onUpdateProject({
+        ...project,
+        scenes: mergedScenes,
+      });
+      setStatusMessage(
+        `${nonEmptyEntries.length}টি নতুন পার্ট বর্তমান সিনের শেষে যুক্ত হয়েছে (মোট ${mergedScenes.length}টি সিন)!`
+      );
+      setShowMergePanel(false);
+    }
+
+    window.setTimeout(() => setStatusMessage(null), 4000);
+  };
+
   const totalSec = getTotalDuration(project.scenes);
+  const usePagination = project.scenes.length > 24;
+  const pageStartIdx = usePagination ? scenePage * SCENES_PER_PAGE : 0;
+  const pageEndIdx = usePagination
+    ? Math.min(project.scenes.length, pageStartIdx + SCENES_PER_PAGE)
+    : project.scenes.length;
+  const visibleScenes = project.scenes.slice(pageStartIdx, pageEndIdx);
 
   return (
     <div className="space-y-5">
       {/* Action Toolbar */}
       <div className="bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowMergePanel((v) => !v)}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+              showMergePanel
+                ? 'bg-emerald-600 border-emerald-600 text-white'
+                : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>JSON পার্ট মার্জ করুন (Merge Parts)</span>
+          </button>
+
           <button
             type="button"
             onClick={() => handleLoadPreset(SAMPLE_BANGLA_PROJECT, 'তিয়াশার চ্যালেঞ্জ (৯:১৬)')}
@@ -291,6 +422,163 @@ export const SceneEditorTab: React.FC<SceneEditorTabProps> = ({
           <span>{project.aspectRatio}</span>
         </div>
       </div>
+
+      {/* Multi-Part JSON Merger Tool */}
+      {showMergePanel && (
+        <section className="bg-white dark:bg-[#121826] border border-emerald-500/40 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <h3 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Layers className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>লং-ফর্ম JSON পার্ট মার্জ করুন (Merge Parts)</span>
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                ৫–১৫ মিনিটের ভিডিওর প্রতিটি পার্টের (Part 1, Part 2, Part 3...) JSON আলাদা বক্সে পেস্ট করুন। প্রতিটি পার্ট যাচাই হয়ে ক্রমানুসারে স্বয়ংক্রিয়ভাবে সিন নম্বর (`id: 1, 2, 3...`) পুনর্বিন্যাস হবে।
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setPartDrafts((prev) => [
+                  ...prev,
+                  { uid: `part-slot-${Date.now()}-${prev.length + 1}`, text: '' },
+                ])
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>নতুন পার্ট বক্স যোগ করুন</span>
+            </button>
+          </div>
+
+          {mergeErrors.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs text-rose-800 dark:text-rose-200 space-y-1"
+            >
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
+                <span>মার্জ ত্রুটি — আপনার বর্তমান প্রজেক্টের কোনো সিন হারায়নি:</span>
+              </div>
+              <ul className="list-disc list-inside space-y-0.5 pl-1">
+                {mergeErrors.map((err, eIdx) => (
+                  <li key={eIdx}>{err}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {partDrafts.map((slot, pIdx) => {
+              const info = parsedParts[pIdx];
+              const isValid = Boolean(info && !info.isEmpty && info.result?.valid);
+              const isInvalid = Boolean(info && !info.isEmpty && !info.result?.valid);
+              return (
+                <div
+                  key={slot.uid}
+                  className={`rounded-xl border p-3.5 space-y-2.5 bg-slate-50 dark:bg-[#0B0F17] ${
+                    isValid
+                      ? 'border-emerald-500/50'
+                      : isInvalid
+                      ? 'border-rose-500/50'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      পার্ট #{pIdx + 1}
+                    </span>
+
+                    <div className="flex items-center gap-1.5">
+                      {isValid && info?.result?.scenes && (
+                        <span className="text-[11px] font-mono-code font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                          ✓ {info.result.scenes.length}টি সিন ({formatTimeMMSS(info.result.totalDurationSec || 0)})
+                        </span>
+                      )}
+                      {isInvalid && (
+                        <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                          ✕ ত্রুটি
+                        </span>
+                      )}
+                      {partDrafts.length > 1 && (
+                        <button
+                          type="button"
+                          title="পার্ট বক্স মুছুন"
+                          aria-label={`পার্ট ${pIdx + 1} বক্স মুছুন`}
+                          onClick={() =>
+                            setPartDrafts((prev) => prev.filter((_, i) => i !== pIdx))
+                          }
+                          className="p-1 rounded text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <textarea
+                    rows={6}
+                    spellCheck={false}
+                    value={slot.text}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMergeErrors([]);
+                      setPartDrafts((prev) =>
+                        prev.map((item, i) => (i === pIdx ? { ...item, text: val } : item))
+                      );
+                    }}
+                    placeholder={`Part ${pIdx + 1}-এর JSON এখানে পেস্ট করুন...`}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121826] p-2.5 text-[11px] font-mono-code text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-sky-500/40 resize-y"
+                  />
+
+                  {isInvalid && info?.result?.errors[0] && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400 leading-snug">
+                      {info.result.errors[0]}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                setPartDrafts([
+                  { uid: 'part-slot-1', text: '' },
+                  { uid: 'part-slot-2', text: '' },
+                  { uid: 'part-slot-3', text: '' },
+                ]);
+                setMergeErrors([]);
+              }}
+              className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+            >
+              সব পার্ট বক্স পরিষ্কার করুন
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => handleExecuteMerge('append')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-sky-500/50 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>বর্তমান সিনের শেষে যুক্ত করুন (Append)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleExecuteMerge('replace')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer transition-colors"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>সব পার্ট মার্জ করে প্রজেক্ট সেট করুন</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Feedback Banners */}
       {validationErrors.length > 0 && (
@@ -389,8 +677,53 @@ export const SceneEditorTab: React.FC<SceneEditorTabProps> = ({
             </button>
           </div>
 
+          {usePagination && (
+            <div className="bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                দেখানো হচ্ছে বিট <strong className="text-slate-900 dark:text-slate-100">{pageStartIdx + 1}–{pageEndIdx}</strong> (মোট {project.scenes.length}টি · পেজ {scenePage + 1}/{totalPages})
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="পেজে যান"
+                  value={scenePage}
+                  onChange={(e) => setScenePage(parseInt(e.target.value, 10) || 0)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                >
+                  {Array.from({ length: totalPages }).map((_, pg) => {
+                    const sFrom = pg * SCENES_PER_PAGE + 1;
+                    const sTo = Math.min(project.scenes.length, (pg + 1) * SCENES_PER_PAGE);
+                    return (
+                      <option key={pg} value={pg}>
+                        বিট #{sFrom}–#{sTo}
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  disabled={scenePage === 0}
+                  onClick={() => setScenePage((p) => Math.max(0, p - 1))}
+                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                  aria-label="আগের পেজ"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={scenePage >= totalPages - 1}
+                  onClick={() => setScenePage((p) => Math.min(totalPages - 1, p + 1))}
+                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                  aria-label="পরের পেজ"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="space-y-3.5">
-            {project.scenes.map((scene, idx) => {
+            {visibleScenes.map((scene, localIdx) => {
+              const idx = pageStartIdx + localIdx;
               const normalizedSfx = getSceneSfxCue(scene);
 
               return (
@@ -944,6 +1277,32 @@ export const SceneEditorTab: React.FC<SceneEditorTabProps> = ({
               );
             })}
           </div>
+
+          {usePagination && (
+            <div className="bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+              <button
+                type="button"
+                disabled={scenePage === 0}
+                onClick={() => setScenePage((p) => Math.max(0, p - 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>আগের পেজ</span>
+              </button>
+              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                পেজ {scenePage + 1} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={scenePage >= totalPages - 1}
+                onClick={() => setScenePage((p) => Math.min(totalPages - 1, p + 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <span>পরের পেজ</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </section>
       </div>
     </div>

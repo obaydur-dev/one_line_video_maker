@@ -592,3 +592,98 @@ export function validateSceneDnaJson(rawInput: string): JsonValidationResult {
 export function formatProjectJson(project: SceneDnaProject): string {
   return JSON.stringify(project, null, 2);
 }
+
+export interface PartValidationResult {
+  valid: boolean;
+  scenes?: SceneDnaItem[];
+  detectedTitle?: string;
+  aspectRatio?: AspectRatio;
+  visualStyle?: VisualStyle;
+  languageMode?: LanguageMode;
+  totalDurationSec?: number;
+  errors: string[];
+}
+
+/**
+ * Validates a single JSON segment/part (either a full SceneDNA object `{ scenes: [...] }`
+ * or a bare array `[ ... ]`) without mutating any existing project state.
+ */
+export function validateScenePartJson(rawInput: string): PartValidationResult {
+  if (!rawInput || !rawInput.trim()) {
+    return {
+      valid: false,
+      errors: ['পার্টের JSON বক্সটি খালি রয়েছে।'],
+    };
+  }
+
+  const cleaned = stripCodeFences(rawInput);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'অজানা সিনট্যাক্স ত্রুটি';
+    return {
+      valid: false,
+      errors: [
+        `JSON সিনট্যাক্স ত্রুটি (${msg})। আউটপুট মাঝপথে কেটে গেলে শেষের অসম্পূর্ণ অংশ বা ব্র্যাকেট ঠিক করুন।`,
+      ],
+    };
+  }
+
+  // Allow bare scene arrays by wrapping into a temporary project shell
+  const wrappedInput = Array.isArray(parsed)
+    ? JSON.stringify({ title: 'Merged Part', scenes: parsed })
+    : cleaned;
+
+  const check = validateSceneDnaJson(wrappedInput);
+  if (!check.valid || !check.project) {
+    return {
+      valid: false,
+      errors: check.errors,
+    };
+  }
+
+  const totalDurationSec = Number(
+    check.project.scenes.reduce((acc, s) => acc + s.durationSec, 0).toFixed(2)
+  );
+
+  return {
+    valid: true,
+    scenes: check.project.scenes,
+    detectedTitle:
+      typeof (parsed as Record<string, unknown>)?.title === 'string'
+        ? ((parsed as Record<string, unknown>).title as string).trim()
+        : undefined,
+    aspectRatio: check.project.aspectRatio,
+    visualStyle: check.project.visualStyle,
+    languageMode: check.project.languageMode,
+    totalDurationSec,
+    errors: [],
+  };
+}
+
+/**
+ * Concatenates multiple scene lists in order and cleanly re-numbers `id` sequentially (1..N).
+ */
+export function mergeAndRenumberScenes(parts: SceneDnaItem[][]): SceneDnaItem[] {
+  const merged: SceneDnaItem[] = [];
+  let seqId = 1;
+  for (const part of parts) {
+    for (const s of part) {
+      merged.push({
+        ...s,
+        id: seqId,
+        subtitleHighlightWords: [...(s.subtitleHighlightWords || [])],
+        character: { ...s.character },
+        secondaryCharacter: s.secondaryCharacter ? { ...s.secondaryCharacter } : null,
+        heroProps: (s.heroProps || []).map((p) => ({
+          ...p,
+          items: p.items ? [...p.items] : undefined,
+        })),
+        sfx: { ...s.sfx },
+      });
+      seqId += 1;
+    }
+  }
+  return merged;
+}

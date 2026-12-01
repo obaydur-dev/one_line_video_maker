@@ -2,15 +2,24 @@ import { SceneDnaItem } from '../types/sceneDna';
 
 export function formatTimeMMSS(totalSeconds: number): string {
   const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? totalSeconds : 0;
-  const mins = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
+  const whole = Math.floor(safe);
+  const hours = Math.floor(whole / 3600);
+  const mins = Math.floor((whole % 3600) / 60);
+  const secs = whole % 60;
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export function formatTimeDetailed(totalSeconds: number): string {
   const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? totalSeconds : 0;
-  const mins = Math.floor(safe / 60);
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
   const secs = (safe % 60).toFixed(1).padStart(4, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${secs}`;
+  }
   return `${String(mins).padStart(2, '0')}:${secs}`;
 }
 
@@ -82,9 +91,138 @@ export function getSceneStartTimes(scenes: SceneDnaItem[]): number[] {
   return starts;
 }
 
+export interface SceneChapterMarker {
+  chapterNumber: number;
+  label: string;
+  startSceneIndex: number;
+  endSceneIndex: number;
+  startTimeSec: number;
+  endTimeSec: number;
+}
+
+/**
+ * Groups large timelines into clean chapters (~60-120s blocks or ~15-30 beats each)
+ * for instant jump-to-chapter navigation in long-form projects.
+ */
+export function buildSceneChapters(
+  scenes: SceneDnaItem[],
+  sceneStarts: number[]
+): SceneChapterMarker[] {
+  if (!scenes || scenes.length === 0) return [];
+  const totalSec = getTotalDuration(scenes);
+  const blockSec = totalSec >= 600 ? 120 : totalSec >= 180 ? 90 : 45;
+  const chapters: SceneChapterMarker[] = [];
+
+  let blockStartIdx = 0;
+  let blockStartTime = sceneStarts[0] ?? 0;
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const dur = Math.max(0.5, Number.isFinite(sc.durationSec) ? sc.durationSec : 2.2);
+    const nextEndTime = (sceneStarts[i] ?? 0) + dur;
+    const elapsedInBlock = nextEndTime - blockStartTime;
+    const beatCountInBlock = i - blockStartIdx + 1;
+    const isLast = i === scenes.length - 1;
+
+    if (isLast || (elapsedInBlock >= blockSec && beatCountInBlock >= 4) || beatCountInBlock >= 35) {
+      const headScene = scenes[blockStartIdx];
+      const rawHint = (headScene.topBadge || headScene.narration || '').trim();
+      const shortHint = rawHint.length > 24 ? `${rawHint.slice(0, 22).trim()}...` : rawHint;
+      chapters.push({
+        chapterNumber: chapters.length + 1,
+        label: shortHint || `অংশ ${chapters.length + 1}`,
+        startSceneIndex: blockStartIdx,
+        endSceneIndex: i,
+        startTimeSec: blockStartTime,
+        endTimeSec: Number(nextEndTime.toFixed(2)),
+      });
+      blockStartIdx = i + 1;
+      blockStartTime = Number(nextEndTime.toFixed(2));
+    }
+  }
+
+  return chapters;
+}
+
+export interface ExportSegmentOption {
+  id: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+}
+
+export function buildExportSegments(totalDurationSec: number): ExportSegmentOption[] {
+  const safeTotal = Math.max(0, Number(totalDurationSec.toFixed(2)));
+  const allOption: ExportSegmentOption = {
+    id: 'full',
+    label: `সম্পূর্ণ ভিডিও (${formatTimeMMSS(0)} – ${formatTimeMMSS(safeTotal)})`,
+    startSec: 0,
+    endSec: safeTotal,
+  };
+
+  if (safeTotal <= 180) {
+    return [allOption];
+  }
+
+  const segmentLength = safeTotal >= 600 ? 240 : 180; // 4 min chunks for 10m+, 3 min for 3-9m
+  const segments: ExportSegmentOption[] = [allOption];
+  let cursor = 0;
+  let idx = 1;
+
+  while (cursor < safeTotal - 0.5) {
+    const nextEnd = Math.min(safeTotal, cursor + segmentLength);
+    // Avoid creating a tiny <30s leftover segment by folding it into the previous segment
+    const remainingAfter = safeTotal - nextEnd;
+    const finalEnd = remainingAfter > 0 && remainingAfter < 30 ? safeTotal : nextEnd;
+    segments.push({
+      id: `part-${idx}`,
+      label: `অংশ ${idx} (${formatTimeMMSS(cursor)} – ${formatTimeMMSS(finalEnd)})`,
+      startSec: Number(cursor.toFixed(2)),
+      endSec: Number(finalEnd.toFixed(2)),
+    });
+    cursor = finalEnd;
+    idx += 1;
+  }
+
+  return segments;
+}
+
+function distributeRoundingDrift(rounded: number[], targetTotalSec: number, minVal: number): number[] {
+  const out = [...rounded];
+  const currentSum = out.reduce((a, b) => a + b, 0);
+  let remainingCents = Math.round((targetTotalSec - currentSum) * 100);
+  if (out.length === 0 || remainingCents === 0) return out;
+
+  // Spread 0.01s adjustments across longest scenes first so no single scene drops below minVal
+  const order = out
+    .map((val, idx) => ({ val, idx }))
+    .sort((a, b) => b.val - a.val);
+
+  let guard = 0;
+  while (remainingCents !== 0 && guard < out.length * 400) {
+    let changed = false;
+    for (const entry of order) {
+      if (remainingCents === 0) break;
+      if (remainingCents > 0) {
+        out[entry.idx] = Number((out[entry.idx] + 0.01).toFixed(2));
+        remainingCents -= 1;
+        changed = true;
+      } else if (out[entry.idx] - 0.01 >= minVal) {
+        out[entry.idx] = Number((out[entry.idx] - 0.01).toFixed(2));
+        remainingCents += 1;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+    guard += 1;
+  }
+
+  return out;
+}
+
 /**
  * Proportionally distributes targetTotalSec across scenes based on Bangla narration length & word count,
- * enforcing a sensible minimum duration per scene and normalizing the final total cleanly.
+ * enforcing a sensible minimum duration per scene and normalizing the final total cleanly (even for 300+ scenes).
  */
 export function autoSyncSceneDurations(
   scenes: SceneDnaItem[],
@@ -105,18 +243,12 @@ export function autoSyncSceneDurations(
   });
 
   const weightSum = weights.reduce((a, b) => a + b, 0) || scenes.length;
-
   const rawDurations = weights.map((w) => minPerScene + (distributable * w) / weightSum);
-
-  // Round to 2 decimals and absorb rounding drift in the longest/last scene
-  const rounded = rawDurations.map((d) => Number(d.toFixed(2)));
-  const currentSum = rounded.reduce((a, b) => a + b, 0);
-  const diff = Number((targetTotalSec - currentSum).toFixed(2));
-
-  if (rounded.length > 0 && Math.abs(diff) > 0) {
-    const lastIdx = rounded.length - 1;
-    rounded[lastIdx] = Math.max(0.5, Number((rounded[lastIdx] + diff).toFixed(2)));
-  }
+  const rounded = distributeRoundingDrift(
+    rawDurations.map((d) => Math.max(0.5, Number(d.toFixed(2)))),
+    targetTotalSec,
+    0.5
+  );
 
   return scenes.map((scene, idx) => ({
     ...scene,
@@ -130,17 +262,13 @@ export function splitDurationsEqually(
 ): SceneDnaItem[] {
   if (!scenes || scenes.length === 0) return scenes;
   const safeTotal = Math.max(scenes.length * 0.5, targetTotalSec);
-  const each = Number((safeTotal / scenes.length).toFixed(2));
-  const list = scenes.map((s) => ({ ...s, durationSec: Math.max(0.5, each) }));
-  const sum = list.reduce((acc, s) => acc + s.durationSec, 0);
-  const diff = Number((safeTotal - sum).toFixed(2));
-  if (list.length > 0 && Math.abs(diff) > 0) {
-    list[list.length - 1].durationSec = Math.max(
-      0.5,
-      Number((list[list.length - 1].durationSec + diff).toFixed(2))
-    );
-  }
-  return list;
+  const each = Math.max(0.5, Number((safeTotal / scenes.length).toFixed(2)));
+  const rounded = distributeRoundingDrift(
+    scenes.map(() => each),
+    safeTotal,
+    0.5
+  );
+  return scenes.map((s, idx) => ({ ...s, durationSec: rounded[idx] }));
 }
 
 export function copyTextSafely(text: string): Promise<boolean> {

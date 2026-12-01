@@ -1,5 +1,15 @@
 export type InputMode = 'topic' | 'script' | 'voice_idea';
-export type TargetDuration = 'Auto' | '30s' | '45s' | '60s' | '90s';
+export type TargetDuration =
+  | 'Auto'
+  | '30s'
+  | '45s'
+  | '60s'
+  | '90s'
+  | '2m'
+  | '5m'
+  | '10m'
+  | '15m'
+  | 'Custom';
 export type AspectRatio = '9:16' | '1:1' | '16:9';
 export type VisualStyle =
   | 'Clean Explainer'
@@ -161,6 +171,7 @@ export interface SetupConfig {
   inputMode: InputMode;
   rawInput: string;
   targetDuration: TargetDuration;
+  customMinutes?: number;
   aspectRatio: AspectRatio;
   visualStyle: VisualStyle;
   languageMode: LanguageMode;
@@ -309,6 +320,7 @@ export const DEFAULT_SETUP_CONFIG: SetupConfig = {
   inputMode: 'topic',
   rawInput: '',
   targetDuration: '45s',
+  customMinutes: 3,
   aspectRatio: '9:16',
   visualStyle: 'Clean Explainer',
   languageMode: 'bn_en',

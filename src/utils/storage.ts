@@ -4,6 +4,7 @@ import {
   SceneDnaProject,
   SetupConfig,
   StudioTab,
+  TargetDuration,
 } from '../types/sceneDna';
 import { validateSceneDnaJson } from './jsonValidator';
 
@@ -22,11 +23,36 @@ const LEGACY_SAMPLE_TITLES = [
   'অফিসের মিটিং থেকে গ্রামের নতুন জীবন',
 ];
 
+const VALID_DURATIONS: readonly TargetDuration[] = [
+  'Auto',
+  '30s',
+  '45s',
+  '60s',
+  '90s',
+  '2m',
+  '5m',
+  '10m',
+  '15m',
+  'Custom',
+];
+
+function isTargetDuration(val: unknown): val is TargetDuration {
+  return typeof val === 'string' && VALID_DURATIONS.includes(val as TargetDuration);
+}
+
 export function safeLoadSetup(): SetupConfig {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEYS.SETUP);
     if (!raw) return DEFAULT_SETUP_CONFIG;
     const parsed = JSON.parse(raw) as Partial<SetupConfig>;
+    const rawCustomMin =
+      typeof parsed.customMinutes === 'number'
+        ? parsed.customMinutes
+        : Number(parsed.customMinutes);
+    const customMinutes = Number.isFinite(rawCustomMin)
+      ? Math.max(1, Math.min(120, Math.round(rawCustomMin)))
+      : DEFAULT_SETUP_CONFIG.customMinutes;
+
     return {
       inputMode:
         parsed.inputMode === 'topic' ||
@@ -35,14 +61,10 @@ export function safeLoadSetup(): SetupConfig {
           ? parsed.inputMode
           : DEFAULT_SETUP_CONFIG.inputMode,
       rawInput: typeof parsed.rawInput === 'string' ? parsed.rawInput : '',
-      targetDuration:
-        parsed.targetDuration === 'Auto' ||
-        parsed.targetDuration === '30s' ||
-        parsed.targetDuration === '45s' ||
-        parsed.targetDuration === '60s' ||
-        parsed.targetDuration === '90s'
-          ? parsed.targetDuration
-          : DEFAULT_SETUP_CONFIG.targetDuration,
+      targetDuration: isTargetDuration(parsed.targetDuration)
+        ? parsed.targetDuration
+        : DEFAULT_SETUP_CONFIG.targetDuration,
+      customMinutes,
       aspectRatio:
         parsed.aspectRatio === '9:16' ||
         parsed.aspectRatio === '1:1' ||

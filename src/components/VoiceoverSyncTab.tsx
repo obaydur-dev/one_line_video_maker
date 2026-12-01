@@ -1,7 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FileAudio,
   RotateCcw,
   SlidersHorizontal,
@@ -30,6 +32,7 @@ interface VoiceoverSyncTabProps {
 }
 
 const ACCEPTED_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.ogg', '.webm'];
+const SYNC_SCENES_PER_PAGE = 25;
 
 export const VoiceoverSyncTab: React.FC<VoiceoverSyncTabProps> = ({
   project,
@@ -44,6 +47,15 @@ export const VoiceoverSyncTab: React.FC<VoiceoverSyncTabProps> = ({
   const [isProbingAudio, setIsProbingAudio] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncPage, setSyncPage] = useState(0);
+
+  const totalSyncPages = Math.max(1, Math.ceil(project.scenes.length / SYNC_SCENES_PER_PAGE));
+
+  useEffect(() => {
+    if (syncPage >= totalSyncPages) {
+      setSyncPage(Math.max(0, totalSyncPages - 1));
+    }
+  }, [syncPage, totalSyncPages]);
 
   const speechSupported =
     typeof window !== 'undefined' && 'speechSynthesis' in window;
@@ -94,7 +106,7 @@ export const VoiceoverSyncTab: React.FC<VoiceoverSyncTabProps> = ({
       URL.revokeObjectURL(objectUrl);
       setIsProbingAudio(false);
       setAudioError('অডিও ফাইলের সময়সীমা পড়া যায়নি (টাইমআউট)। ফাইলটি নষ্ট হতে পারে।');
-    }, 8000);
+    }, 20000);
 
     probe.onloadedmetadata = () => {
       if (settled) return;
@@ -201,6 +213,12 @@ export const VoiceoverSyncTab: React.FC<VoiceoverSyncTabProps> = ({
   const diffSec = audioAsset
     ? Number((totalSceneDuration - audioAsset.durationSec).toFixed(2))
     : 0;
+  const useSyncPagination = project.scenes.length > 35;
+  const syncPageStart = useSyncPagination ? syncPage * SYNC_SCENES_PER_PAGE : 0;
+  const syncPageEnd = useSyncPagination
+    ? Math.min(project.scenes.length, syncPageStart + SYNC_SCENES_PER_PAGE)
+    : project.scenes.length;
+  const visibleSyncScenes = project.scenes.slice(syncPageStart, syncPageEnd);
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -406,8 +424,53 @@ export const VoiceoverSyncTab: React.FC<VoiceoverSyncTabProps> = ({
           </div>
         </div>
 
+        {useSyncPagination && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+              বিট <strong className="text-slate-900 dark:text-slate-100">{syncPageStart + 1}–{syncPageEnd}</strong> / {project.scenes.length}
+            </span>
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="সিঙ্ক পেজে যান"
+                value={syncPage}
+                onChange={(e) => setSyncPage(parseInt(e.target.value, 10) || 0)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#121826] px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
+              >
+                {Array.from({ length: totalSyncPages }).map((_, pg) => {
+                  const sFrom = pg * SYNC_SCENES_PER_PAGE + 1;
+                  const sTo = Math.min(project.scenes.length, (pg + 1) * SYNC_SCENES_PER_PAGE);
+                  return (
+                    <option key={pg} value={pg}>
+                      বিট #{sFrom}–#{sTo}
+                    </option>
+                  );
+                })}
+              </select>
+              <button
+                type="button"
+                disabled={syncPage === 0}
+                onClick={() => setSyncPage((p) => Math.max(0, p - 1))}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                aria-label="আগের পেজ"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={syncPage >= totalSyncPages - 1}
+                onClick={() => setSyncPage((p) => Math.min(totalSyncPages - 1, p + 1))}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                aria-label="পরের পেজ"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="space-y-3">
-          {project.scenes.map((scene, idx) => {
+          {visibleSyncScenes.map((scene, localIdx) => {
+            const idx = syncPageStart + localIdx;
             const sharePct =
               totalSceneDuration > 0
                 ? Math.round((scene.durationSec / totalSceneDuration) * 100)

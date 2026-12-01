@@ -25,6 +25,8 @@ import {
 } from '../utils/sfxEngine';
 import { rasterizeVectorStageToCanvas } from '../utils/svgExportRenderer';
 import {
+  buildExportSegments,
+  buildSceneChapters,
   copyTextSafely,
   findSceneAtTime,
   formatFileSize,
@@ -47,6 +49,7 @@ interface ExportedVideoInfo {
   mimeType: string;
   extension: 'mp4' | 'webm';
   sizeBytes: number;
+  segmentLabel?: string;
 }
 
 interface ExportMimeCandidate {
@@ -128,6 +131,11 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
   const exportAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const exportStreamRef = useRef<MediaStream | null>(null);
   const isRecordingRef = useRef<boolean>(false);
+  const recordingRangeRef = useRef<{ startSec: number; endSec: number; segmentId: string }>({
+    startSec: 0,
+    endSec: 0,
+    segmentId: 'full',
+  });
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
@@ -135,8 +143,10 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
   const [sfxEnabled, setSfxEnabled] = useState(true);
   const [sfxVolume, setSfxVolume] = useState(0.32);
   const [copiedCueSheet, setCopiedCueSheet] = useState(false);
+  const [showAllSfxCues, setShowAllSfxCues] = useState(false);
 
   const [exportPreset, setExportPreset] = useState<ExportQualityPreset>('standard_30');
+  const [selectedSegmentId, setSelectedSegmentId] = useState<string>('full');
   const [exportState, setExportState] = useState<ExportState>('idle');
   const [exportStatus, setExportStatus] = useState<string>('');
   const [exportWarning, setExportWarning] = useState<string | null>(null);
@@ -145,6 +155,23 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
 
   const totalDuration = useMemo(() => getTotalDuration(project.scenes), [project.scenes]);
   const sceneStarts = useMemo(() => getSceneStartTimes(project.scenes), [project.scenes]);
+  const chapters = useMemo(
+    () => buildSceneChapters(project.scenes, sceneStarts),
+    [project.scenes, sceneStarts]
+  );
+  const exportSegments = useMemo(() => buildExportSegments(totalDuration), [totalDuration]);
+
+  useEffect(() => {
+    if (!exportSegments.some((seg) => seg.id === selectedSegmentId)) {
+      setSelectedSegmentId('full');
+    }
+  }, [exportSegments, selectedSegmentId]);
+
+  const activeExportSegment = useMemo(
+    () => exportSegments.find((seg) => seg.id === selectedSegmentId) || exportSegments[0],
+    [exportSegments, selectedSegmentId]
+  );
+
   const stageDims = useMemo(
     () => getStageDimensions(project.aspectRatio),
     [project.aspectRatio]
@@ -363,14 +390,19 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
 
       const audioEl = stageAudioRef.current;
       let nextTime = currentTimeRef.current;
+      const activeEndTime = isRecordingRef.current
+        ? recordingRangeRef.current.endSec
+        : totalDuration;
 
       if (isRecordingRef.current) {
-        // Lock export clock strictly to wall-clock so recorded video & audio never drift
-        nextTime = Math.max(0, (performance.now() - recordingStartPerfRef.current) / 1000);
+        // Lock export clock strictly to wall-clock starting at segment startSec so recorded video & audio never drift
+        nextTime =
+          recordingRangeRef.current.startSec +
+          Math.max(0, (performance.now() - recordingStartPerfRef.current) / 1000);
         const minFrameGapMs = (1000 / exportPresetRef.current.fps) * 0.85;
         if (now - lastExportPaintPerfRef.current >= minFrameGapMs) {
           lastExportPaintPerfRef.current = now;
-          paintExportFrame(Math.min(nextTime, totalDuration));
+          paintExportFrame(Math.min(nextTime, activeEndTime));
         }
       } else if (audioAsset && audioEl && !audioEl.paused) {
         nextTime = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : nextTime;
@@ -383,11 +415,11 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
         nextTime += dt;
       }
 
-      if (nextTime >= totalDuration) {
-        currentTimeRef.current = totalDuration;
-        setCurrentTimeSec(totalDuration);
+      if (nextTime >= activeEndTime) {
+        currentTimeRef.current = activeEndTime;
+        setCurrentTimeSec(activeEndTime);
         if (isRecordingRef.current) {
-          paintExportFrame(totalDuration);
+          paintExportFrame(activeEndTime);
         }
         stopPlaybackLoop();
         finishRecordingIfActive();
@@ -533,19 +565,27 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
     }
 
     const preset = exportPresetConfig;
+    const segStart = activeExportSegment?.startSec ?? 0;
+    const segEnd = activeExportSegment?.endSec ?? totalDuration;
+    const segDuration = Math.max(0.5, segEnd - segStart);
+    recordingRangeRef.current = {
+      startSec: segStart,
+      endSec: segEnd,
+      segmentId: activeExportSegment?.id || 'full',
+    };
 
     try {
       canvas.width = preset.width;
       canvas.height = preset.height;
 
-      // Paint initial frame at 00:00 before starting stream
-      const firstSnap = findSceneAtTime(project.scenes, 0);
+      // Paint initial frame at segment start before starting stream
+      const firstSnap = findSceneAtTime(project.scenes, segStart);
       await rasterizeVectorStageToCanvas(
         svgRef.current,
         canvas,
         project,
         firstSnap,
-        0,
+        segStart,
         totalDuration,
         preset.width,
         preset.height
@@ -576,7 +616,9 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
             }
             exportAudioSourceRef.current = srcNode;
             dest.stream.getAudioTracks().forEach((t) => combinedTracks.push(t));
-            srcNode.start(0);
+            const audioOffset = Math.min(segStart, Math.max(0, decoded.duration - 0.05));
+            const audioPlayDur = Math.max(0.1, Math.min(segDuration, decoded.duration - audioOffset));
+            srcNode.start(0, audioOffset, audioPlayDur);
           } else {
             setExportWarning(
               'আপনার ব্রাউজারে AudioContext সমর্থিত নয়; অডিও ছাড়াই ভিডিও রেকর্ড করা হচ্ছে।'
@@ -584,7 +626,7 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
           }
         } catch {
           setExportWarning(
-            'অডিও স্ট্রিম সংযুক্ত করা যায়নি; ব্রাউজার সীমাবদ্ধতার কারণে অডিও ছাড়াই ভিডিও রেকর্ড করা হচ্ছে।'
+            'অডিও স্ট্রিম সংযুক্ত করা যায়নি; ব্রাউজার মেমোরি বা ফরম্যাট সীমাবদ্ধতার কারণে অডিও ছাড়াই ভিডিও রেকর্ড করা হচ্ছে।'
           );
           if (exportAudioCtxRef.current) {
             try {
@@ -656,17 +698,19 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
       };
 
       recorder.onerror = () => {
+        exportChunksRef.current = [];
         stopPlaybackLoop();
         cleanupExportResources();
         setExportState('error');
         setExportStatus('');
         setExportError(
-          'ভিডিও রেকর্ডিংয়ের সময় ব্রাউজার থেকে একটি ত্রুটি এসেছে। স্ট্যান্ডার্ড 720p প্রিসেটে পুনরায় চেষ্টা করুন।'
+          'ভিডিও রেকর্ডিংয়ের সময় ব্রাউজার থেকে একটি ত্রুটি এসেছে। দীর্ঘ ভিডিও হলে ৭২০p প্রিসেট ও সেগমেন্ট-ভিত্তিক এক্সপোর্ট চেষ্টা করুন।'
         );
       };
 
       recorder.onstop = () => {
         const chunks = exportChunksRef.current;
+        exportChunksRef.current = [];
         cleanupExportResources();
 
         if (!chunks || chunks.length === 0) {
@@ -676,19 +720,31 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
           return;
         }
 
-        const finalMime = recorder?.mimeType || chosenCandidate?.mimeType || 'video/webm';
-        const ext: 'mp4' | 'webm' = finalMime.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
-        const blob = new Blob(chunks, { type: finalMime });
-        const url = URL.createObjectURL(blob);
+        try {
+          const finalMime = recorder?.mimeType || chosenCandidate?.mimeType || 'video/webm';
+          const ext: 'mp4' | 'webm' = finalMime.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
+          const blob = new Blob(chunks, { type: finalMime });
+          const url = URL.createObjectURL(blob);
 
-        setExportedVideo({
-          url,
-          mimeType: finalMime,
-          extension: ext,
-          sizeBytes: blob.size,
-        });
-        setExportStatus(`${ext.toUpperCase()} ভিডিও সফলভাবে প্রস্তুত হয়েছে!`);
-        setExportState('ready');
+          setExportedVideo({
+            url,
+            mimeType: finalMime,
+            extension: ext,
+            sizeBytes: blob.size,
+            segmentLabel:
+              recordingRangeRef.current.segmentId !== 'full'
+                ? recordingRangeRef.current.segmentId
+                : undefined,
+          });
+          setExportStatus(`${ext.toUpperCase()} ভিডিও সফলভাবে প্রস্তুত হয়েছে!`);
+          setExportState('ready');
+        } catch {
+          setExportState('error');
+          setExportStatus('');
+          setExportError(
+            'ব্রাউজারের মেমোরি সীমাবদ্ধতার কারণে ফাইল তৈরি করা যায়নি। অনুগ্রহ করে সেগমেন্ট-ভিত্তিক এক্সপোর্ট (৩–৪ মিনিট অংশ) ব্যবহার করুন।'
+          );
+        }
       };
 
       isRecordingRef.current = true;
@@ -698,16 +754,18 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
         `${detectedExt.toUpperCase()} · ${preset.width}×${preset.height} · ${preset.fps} FPS-এ রেকর্ড চলছে...`
       );
       setExportState('recording');
-      recorder.start(250);
+      // Use 1000ms chunk interval to reduce array overhead on long 5-15 minute recordings
+      recorder.start(1000);
 
-      await startPlayback(0);
+      await startPlayback(segStart);
     } catch {
+      exportChunksRef.current = [];
       stopPlaybackLoop();
       cleanupExportResources();
       setExportState('error');
       setExportStatus('');
       setExportError(
-        'ভিডিও এক্সপোর্ট শুরু করা যায়নি। অনুগ্রহ করে স্ট্যান্ডার্ড (720p) কোয়ালিটি বেছে নিয়ে আবার চেষ্টা করুন।'
+        'ভিডিও এক্সপোর্ট শুরু করা যায়নি। অনুগ্রহ করে স্ট্যান্ডার্ড (720p) কোয়ালিটি অথবা সেগমেন্ট এক্সপোর্ট বেছে নিয়ে আবার চেষ্টা করুন।'
       );
     }
   };
@@ -717,8 +775,22 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
     finishRecordingIfActive();
   };
 
+  const recordingSegLen = Math.max(
+    0.5,
+    recordingRangeRef.current.endSec - recordingRangeRef.current.startSec
+  );
   const progressPercent =
-    totalDuration > 0 ? Math.min(100, Math.round((currentTimeSec / totalDuration) * 100)) : 0;
+    exportState === 'recording'
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(((currentTimeSec - recordingRangeRef.current.startSec) / recordingSegLen) * 100)
+          )
+        )
+      : totalDuration > 0
+      ? Math.min(100, Math.round((currentTimeSec / totalDuration) * 100))
+      : 0;
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -795,7 +867,7 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
           </div>
         </div>
 
-        {/* Timeline Scrubber */}
+        {/* Timeline Scrubber & Scalable Chapter/Scene Jump */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between text-xs font-mono-code text-slate-600 dark:text-slate-400 tabular-nums">
             <span>{formatTimeMMSS(currentTimeSec)}</span>
@@ -814,30 +886,122 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
             className="w-full accent-sky-600 cursor-pointer disabled:opacity-50"
           />
 
-          <div className="flex items-center gap-1 pt-1">
-            {project.scenes.map((scene, idx) => {
-              const widthPct =
-                totalDuration > 0
-                  ? (scene.durationSec / totalDuration) * 100
-                  : 100 / project.scenes.length;
-              const isCurrent = activeSnapshot?.index === idx;
-              return (
-                <button
-                  key={`${scene.id}-${idx}`}
-                  type="button"
+          {project.scenes.length <= 45 ? (
+            <div className="flex items-center gap-0.5 pt-1">
+              {project.scenes.map((scene, idx) => {
+                const widthPct =
+                  totalDuration > 0
+                    ? (scene.durationSec / totalDuration) * 100
+                    : 100 / project.scenes.length;
+                const isCurrent = activeSnapshot?.index === idx;
+                return (
+                  <button
+                    key={`${scene.id}-${idx}`}
+                    type="button"
+                    disabled={exportState === 'recording'}
+                    onClick={() => handleSeek(sceneStarts[idx] ?? 0)}
+                    title={`বিট ${idx + 1}: ${scene.topBadge || scene.narration.slice(0, 28)}`}
+                    style={{ width: `${widthPct}%` }}
+                    className={`h-2.5 rounded-sm transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                      isCurrent
+                        ? 'bg-sky-500'
+                        : 'bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700'
+                    }`}
+                  />
+                );
+              })}
+            </div>
+          ) : (
+            <div className="flex items-center gap-0.5 pt-1">
+              {chapters.map((ch) => {
+                const chDur = Math.max(0.5, ch.endTimeSec - ch.startTimeSec);
+                const widthPct = totalDuration > 0 ? (chDur / totalDuration) * 100 : 100 / chapters.length;
+                const isCurrent =
+                  activeSnapshot !== null &&
+                  activeSnapshot.index >= ch.startSceneIndex &&
+                  activeSnapshot.index <= ch.endSceneIndex;
+                return (
+                  <button
+                    key={`ch-bar-${ch.chapterNumber}`}
+                    type="button"
+                    disabled={exportState === 'recording'}
+                    onClick={() => handleSeek(ch.startTimeSec)}
+                    title={`অধ্যায় ${ch.chapterNumber} (${formatTimeMMSS(ch.startTimeSec)}): ${ch.label}`}
+                    style={{ width: `${widthPct}%` }}
+                    className={`h-2.5 rounded-sm transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                      isCurrent
+                        ? 'bg-sky-500'
+                        : 'bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700'
+                    }`}
+                  />
+                );
+              })}
+            </div>
+          )}
+
+          {/* Jump-to-Chapter & Jump-to-Scene Controls */}
+          {project.scenes.length > 8 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="jump-chapter-select"
+                  className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                >
+                  অধ্যায়:
+                </label>
+                <select
+                  id="jump-chapter-select"
                   disabled={exportState === 'recording'}
-                  onClick={() => handleSeek(sceneStarts[idx] ?? 0)}
-                  title={`বিট ${idx + 1}: ${scene.topBadge || scene.narration.slice(0, 28)}`}
-                  style={{ width: `${widthPct}%` }}
-                  className={`h-2.5 rounded-sm transition-colors cursor-pointer disabled:cursor-not-allowed ${
-                    isCurrent
-                      ? 'bg-sky-500'
-                      : 'bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700'
-                  }`}
-                />
-              );
-            })}
-          </div>
+                  value={
+                    chapters.find(
+                      (c) =>
+                        activeSnapshot !== null &&
+                        activeSnapshot.index >= c.startSceneIndex &&
+                        activeSnapshot.index <= c.endSceneIndex
+                    )?.chapterNumber ?? 1
+                  }
+                  onChange={(e) => {
+                    const chNum = parseInt(e.target.value, 10);
+                    const target = chapters.find((c) => c.chapterNumber === chNum);
+                    if (target) handleSeek(target.startTimeSec);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                >
+                  {chapters.map((ch) => (
+                    <option key={ch.chapterNumber} value={ch.chapterNumber}>
+                      অধ্যায় {ch.chapterNumber} ({formatTimeMMSS(ch.startTimeSec)}) · {ch.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="jump-scene-select"
+                  className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                >
+                  সরাসরি সিন:
+                </label>
+                <select
+                  id="jump-scene-select"
+                  disabled={exportState === 'recording'}
+                  value={activeSnapshot?.index ?? 0}
+                  onChange={(e) => {
+                    const targetIdx = parseInt(e.target.value, 10) || 0;
+                    handleSeek(sceneStarts[targetIdx] ?? 0);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                >
+                  {project.scenes.map((sc, sIdx) => (
+                    <option key={`jump-${sc.id}-${sIdx}`} value={sIdx}>
+                      #{sIdx + 1} ({formatTimeMMSS(sceneStarts[sIdx] ?? 0)}) ·{' '}
+                      {(sc.topBadge || sc.narration).slice(0, 26)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Playback Controls */}
@@ -970,7 +1134,7 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
               <div className="flex items-center justify-between text-sm font-semibold text-amber-800 dark:text-amber-200 tabular-nums">
                 <span>{exportStatus || 'রেকর্ড হচ্ছে...'}</span>
                 <span>
-                  {formatTimeMMSS(currentTimeSec)} / {formatTimeMMSS(totalDuration)} ({progressPercent}%)
+                  {formatTimeMMSS(currentTimeSec)} / {formatTimeMMSS(recordingRangeRef.current.endSec)} ({progressPercent}%)
                 </span>
               </div>
               <div className="w-full h-2 rounded-full bg-amber-950/20 dark:bg-amber-950/50 overflow-hidden">
@@ -1017,13 +1181,40 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
                 </select>
               </div>
 
+              {exportSegments.length > 1 && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="export-segment-select"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    এক্সপোর্ট রেঞ্জ (দীর্ঘ ভিডিওর জন্য সেগমেন্ট-ভিত্তিক)
+                  </label>
+                  <select
+                    id="export-segment-select"
+                    value={selectedSegmentId}
+                    onChange={(e) => setSelectedSegmentId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  >
+                    {exportSegments.map((seg) => (
+                      <option key={seg.id} value={seg.id}>
+                        {seg.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={handleStartExport}
                 className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-slate-900 dark:bg-sky-600 hover:opacity-95 dark:hover:bg-sky-500 text-white text-sm font-semibold transition-colors cursor-pointer"
               >
                 <Film className="w-4 h-4" />
-                <span>ভিডিও রেকর্ড ও এক্সপোর্ট শুরু করুন</span>
+                <span>
+                  {activeExportSegment && activeExportSegment.id !== 'full'
+                    ? `নির্বাচিত অংশ এক্সপোর্ট করুন (${formatTimeMMSS(activeExportSegment.startSec)}–${formatTimeMMSS(activeExportSegment.endSec)})`
+                    : 'ভিডিও রেকর্ড ও এক্সপোর্ট শুরু করুন'}
+                </span>
               </button>
 
               <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -1033,6 +1224,12 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
                   ? 'ব্রাউজার ফরম্যাট: আপনার ব্রাউজার সরাসরি MP4 এনকোডিং সমর্থন না করলে স্বয়ংক্রিয়ভাবে WebM ফরম্যাটে সেভ হবে।'
                   : 'এই ব্রাউজারে সরাসরি ভিডিও রেকর্ডিং সমর্থিত নয়।'}
               </p>
+
+              {totalDuration >= 300 && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 text-[11px] text-sky-800 dark:text-sky-200 leading-relaxed">
+                  <strong>লং-ফর্ম এক্সপোর্ট পরামর্শ (৫–১৫+ মিনিট):</strong> ব্রাউজার রেকর্ডিং মেমোরি (RAM)-তে ডেটা জমা রাখে। ১০–১৫ মিনিটের ভিডিও এক্সপোর্টে ব্রাউজার স্লো বা মেমোরি চাপ মনে হলে উপরে <strong>স্ট্যান্ডার্ড (720p)</strong> নির্বাচন করে <strong>সেগমেন্ট-ভিত্তিক (অংশ ১, অংশ ২...)</strong> এক্সপোর্ট করুন অথবা স্টেজ প্লে করে OBS/স্ক্রিন রেকর্ডার ব্যবহার করুন।
+                </div>
+              )}
             </div>
           )}
 
@@ -1073,7 +1270,9 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
 
               <a
                 href={exportedVideo.url}
-                download={`scenedna-${project.aspectRatio.replace(':', 'x')}.${exportedVideo.extension}`}
+                download={`scenedna-${project.aspectRatio.replace(':', 'x')}${
+                  exportedVideo.segmentLabel ? `-${exportedVideo.segmentLabel}` : ''
+                }.${exportedVideo.extension}`}
                 className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
               >
                 <Download className="w-4 h-4" />
@@ -1202,39 +1401,69 @@ export const CanvasStageTab: React.FC<CanvasStageTabProps> = ({
             </div>
           )}
 
+          {project.scenes.length > 50 && (
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+              <span>
+                {showAllSfxCues
+                  ? `সব ${project.scenes.length}টি কিউ দেখানো হচ্ছে`
+                  : 'পারফরম্যান্সের জন্য বর্তমান সিনের আশেপাশের ৩০টি কিউ দেখানো হচ্ছে'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowAllSfxCues((v) => !v)}
+                className="text-sky-600 dark:text-sky-400 font-semibold hover:underline cursor-pointer"
+              >
+                {showAllSfxCues ? 'সক্রিয় অংশ দেখুন' : 'সব দেখুন'}
+              </button>
+            </div>
+          )}
+
           <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800 max-h-48 overflow-y-auto pr-1">
-            {project.scenes.map((sc, sIdx) => {
-              const cue = getSceneSfxCue(sc);
-              const start = sceneStarts[sIdx] ?? 0;
-              return (
-                <div
-                  key={`${sc.id}-sheet-${sIdx}`}
-                  className="flex items-center justify-between gap-2 text-xs py-1 text-slate-600 dark:text-slate-400"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleSeek(start + cue.timeOffsetSec)}
-                    className="text-left truncate hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+            {(() => {
+              const activeIdx = activeSnapshot?.index ?? 0;
+              const startWin =
+                project.scenes.length > 50 && !showAllSfxCues
+                  ? Math.max(0, activeIdx - 12)
+                  : 0;
+              const endWin =
+                project.scenes.length > 50 && !showAllSfxCues
+                  ? Math.min(project.scenes.length, startWin + 30)
+                  : project.scenes.length;
+
+              return project.scenes.slice(startWin, endWin).map((sc, localIdx) => {
+                const sIdx = startWin + localIdx;
+                const cue = getSceneSfxCue(sc);
+                const start = sceneStarts[sIdx] ?? 0;
+                return (
+                  <div
+                    key={`${sc.id}-sheet-${sIdx}`}
+                    className="flex items-center justify-between gap-2 text-xs py-1 text-slate-600 dark:text-slate-400"
                   >
-                    <span className="font-mono-code text-sky-600 dark:text-sky-400 tabular-nums">
-                      {formatTimeMMSS(start + cue.timeOffsetSec)}
-                    </span>{' '}
-                    · <span className="font-mono-code">{cue.cue}</span> — {cue.label}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`${cue.label} টেস্ট`}
-                    onClick={() => {
-                      unlockSfxAudio();
-                      playSynthesizedSfxCue(cue, sfxVolume);
-                    }}
-                    className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-sky-500 cursor-pointer shrink-0"
-                  >
-                    <Volume2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })}
+                    <button
+                      type="button"
+                      onClick={() => handleSeek(start + cue.timeOffsetSec)}
+                      className="text-left truncate hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                    >
+                      <span className="font-mono-code text-sky-600 dark:text-sky-400 tabular-nums">
+                        {formatTimeMMSS(start + cue.timeOffsetSec)}
+                      </span>{' '}
+                      · <span className="font-mono-code">{cue.cue}</span> — {cue.label}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`${cue.label} টেস্ট`}
+                      onClick={() => {
+                        unlockSfxAudio();
+                        playSynthesizedSfxCue(cue, sfxVolume);
+                      }}
+                      className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-sky-500 cursor-pointer shrink-0"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              });
+            })()}
           </div>
         </div>
       </section>

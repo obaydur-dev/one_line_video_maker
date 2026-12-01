@@ -193,11 +193,17 @@ export async function rasterizeVectorStageToCanvas(
           ctx.drawImage(img, 0, 0, outW, outH);
           paintHudScaled();
         } finally {
+          img.onload = null;
+          img.onerror = null;
+          img.src = '';
           URL.revokeObjectURL(url);
           resolve();
         }
       };
       img.onerror = () => {
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
         URL.revokeObjectURL(url);
         resolve();
       };
